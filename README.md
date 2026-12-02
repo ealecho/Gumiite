@@ -50,7 +50,9 @@ USB out to an external mixer such as the Teenage Engineering EP-136 K.O. Sidekic
 | Area | Change |
 |---|---|
 | External mixer | Fixed silent playback on Samsung/Qualcomm phones; decks take the full screen in external mode; output limiter instead of a hard clip |
-| Recording | REC records the USB mixer's own mix (its effects included) to a WAV in Music/SideDeck |
+| Bluetooth mixer output | Route a USB mixer's post-FX return (e.g. EP-136 K.O. Sidekick) out to a paired Bluetooth A2DP / LE Audio speaker on Android, simultaneously with REC |
+| MIDI deck controller | Android Bluetooth LE & multi-device USB MIDI deck control with a mirrored 27-key M-VAVE FM-1 (Groove OS) preset, full Library browsing & track loading, and per-action MIDI Learn |
+| Recording | REC records the USB mixer's own mix (its effects included) to a WAV in Music/Gumiite |
 | Waveforms | rbxport-style 3-band waveforms, mirrored at a shared centre line; pinch zoom; smooth motion |
 | Deck controls | New control row and two-column transport rail, CUE, hot cues A–D, quantize, beat jump, on-wave nudge; tap the title for track details |
 | Navigation | Drag the waveform to scrub; bar / phrase counter; track sections (intro, break, drop, outro) with a countdown |
@@ -89,10 +91,72 @@ waveform; tap REC again to stop.
 - Debug builds have **Settings → External mixer → Test USB input (1 min)**,
   which records every input channel and shows each one's level, for checking
   what another mixer sends back.
-- Debug builds also have **Settings → External mixer → Test MIDI input**, which
-  lists every MIDI message a USB mixer sends. The EP-136 K.O. (firmware 1.0.3)
-  sends its controls only in MIDI Control mode, where its mixer effects are off;
-  in Multi mode it receives MIDI but sends none.
+
+### Bluetooth speaker output for external mixer (Android)
+
+![Portable Android DJ rig: M-VAVE FM-1 over Bluetooth LE MIDI into Android phone running Gumiite, 4-channel USB-C audio out to EP-136 K.O. Sidekick, wet post-FX stereo mix returned over USB-C ch 1–2 for REC WAV and optional Bluetooth speaker playback](screenshots/hardware-rig.jpg)
+
+In external mixer mode on Android, **Settings → External mixer → Output mix to
+Bluetooth speaker** captures the USB mixer's wet stereo return (input channels
+1–2 — after its hardware EQ, faders and effects) and plays it out to a connected
+Bluetooth A2DP or LE Audio speaker while the phone keeps sending Deck A (ch 1–2)
+and Deck B (ch 3–4) to the mixer over USB.
+
+- **Works alongside REC:** USB input capture is shared (`UsbReturnCapture`), so
+  recording a set to WAV and monitoring on a Bluetooth speaker run at the same
+  time without competing for the USB audio input.
+- **Makeup gain & peak limiter:** Because the EP-136 returns its USB mix ~25 dB
+  quiet, a live **Bluetooth output gain** slider (0–30 dB, default **+24 dB**)
+  lifts the mix cleanly into a `-0.3 dBFS` stereo peak limiter.
+- **Clock-drift smoothing & routing safeguard:** An elastic ring buffer (~90 ms
+  target, 200 ms Bluetooth `AudioTrack` buffer) with inaudible adaptive
+  resampling (`±0.35 %`) prevents clicks or growing delay between unsynchronised
+  USB and Bluetooth clocks. Playback verifies `routedDevice` lands on Bluetooth
+  both at start and on routing changes, stopping immediately if Android tries to
+  reroute elsewhere (preventing USB feedback loops).
+- **Latency note:** Bluetooth A2DP adds ~150–250 ms of wireless delay, so wired
+  cue headphones plugged into the EP-136 will be ahead of the speaker; for zero
+  latency, connect a 3.5 mm cable from the EP-136's Main out to the speaker.
+  *(Android only; iOS `AVAudioSessionCategoryMultiRoute` disallows Bluetooth A2DP.)*
+
+### MIDI deck controller (Android — Bluetooth LE & USB)
+
+In **Multi** USB audio mode (where its hardware mixer and FX run), the EP-136
+K.O. Sidekick sends no MIDI. **Settings → External mixer → MIDI deck controller**
+lets you pair a separate Bluetooth LE or USB MIDI controller — such as an
+**M-VAVE FM-1 running Groove OS 3.0** — for tactile deck transport, cues, loops,
+and library browsing while the EP-136 stays dedicated to mixing and FX.
+
+![M-VAVE FM-1 27-key mirrored DJ layout (F3–G5): Mode 1 Decks (Deck A left edge inward, Deck B right edge inward, center Library toggle) and Mode 2 Library Open (scroll up/down, switch tabs, load Deck A or Deck B with live decks locked out)](screenshots/fm1-keymap.png)
+
+- **Bluetooth LE MIDI + multi-device USB MIDI:** Connect the FM-1 wirelessly
+  over BLE MIDI (leaving the phone's USB-C port free for the EP-136), or plug
+  both into a USB-C hub — all connected USB MIDI devices open simultaneously so
+  a silent EP-136 never blocks a second USB controller.
+- **Mirrored 27-key M-VAVE FM-1 preset (`F3–G5`, any MIDI channel):**
+  - **Deck A (left edge → inward)** and **Deck B (right edge ← inward)** mirror
+    each other identically: white keys = **CUE** (CDJ hold-to-preview on Note
+    On/Off), **PLAY**, Hot Cues **A–D**, **SYNC**; outer 3 black keys = Loop
+    **‹ / LP / ›**; inner 2 black keys = **Nudge − / +** (hold to bend playing
+    tempo, tap to jog paused); center white keys = **Beat Jump ▶▶** for Deck A
+    and Deck B.
+  - **Dead-center black key (`F#4`):** Opens and closes the **Library**. While
+    the Library is open, unused deck keys are locked out so playing tracks stay
+    safe: the center white keys scroll **▲ / ▼** (hold to fast-scroll), far-left
+    loads **Deck A**, far-right loads **Deck B**, and the 2nd white keys switch
+    tabs (*Local · Remote · USB · History*, or back out of a Remote playlist).
+- **One-tap octave alignment & MIDI Learn:** Tap **Match leftmost key** and
+  press the leftmost key on your FM-1 to align all 27 keys to any octave, tap
+  **Learn** on any action to map custom notes or CCs, or open **MIDI monitor**
+  to inspect raw USB and BLE MIDI messages live.
+- **Groove OS 3.0 quick setup on the FM-1:**
+  1. Tap **GLO → SETTINGS → BLUETOOTH** and set it to **ON** *(BLE MIDI needs
+     only `ON`, not `PAIRING`)*.
+  2. On **TRACKS**, turn **ALGORITHM** to pick a synth track (e.g. `T2`), press
+     **EDIT**, scroll down to **TRACK ▸ → ENGINE → MIDI OUT**, and tap **HOME**.
+  3. Press **SAVE** so the FM-1 boots straight back onto your silent `MIDI`
+     track next time. *(If connecting over USB instead of Bluetooth, also set
+     `GLO → SETTINGS → USB AUDIO` to `OFF` so Android uses USB MIDI only.)*
 
 ### External mixer (USB) fix
 
