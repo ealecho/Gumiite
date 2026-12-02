@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -45,6 +46,9 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   final _cache = AnalysisCache.instance;
   final _search = TextEditingController();
   int _tab = 0;
+  int _selectedIndex = 0;
+  final ScrollController _scrollCtrl = ScrollController();
+  StreamSubscription<LibraryMidiCmd>? _midiSub;
 
   // USB tab: the last imported rekordbox stick.
   List<StickTrack> _stick = const [];
@@ -64,6 +68,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     widget.library.addListener(_onLib);
     _djSeen = _djView();
     widget.dj.addListener(_onDj);
+    _midiSub = widget.dj.libraryMidiCommands.listen(_onMidiCmd);
   }
 
   void _onLib() {
@@ -108,10 +113,146 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
 
   @override
   void dispose() {
+    _midiSub?.cancel();
+    _scrollCtrl.dispose();
     widget.library.removeListener(_onLib);
     widget.dj.removeListener(_onDj);
     _search.dispose();
     super.dispose();
+  }
+
+  bool get _showMidiCursor =>
+      widget.dj.midiEnabled && widget.dj.midiDevices.isNotEmpty;
+
+  List<LibraryTrack> _localVisible() => _sorted(
+        widget.library.filtered,
+        (t) => (title: t.title, artist: t.artist, bpm: t.bpm, key: t.key),
+      );
+
+  List<SubsonicTrack> _remoteVisible() => _sorted(
+        _remote,
+        (t) {
+          final m = _remoteMeta[t.id];
+          return (title: t.title, artist: t.artist, bpm: m?.bpm, key: m?.key);
+        },
+      );
+
+  List<PlayedTrack> _historyVisible() {
+    final sessions = HistoryStore.sessions(widget.dj.history);
+    final q = _search.text.trim().toLowerCase();
+    final out = <PlayedTrack>[];
+    for (final s in sessions) {
+      var plays = s.tracks;
+      if (q.isNotEmpty) {
+        plays = plays
+            .where((t) => t.title.toLowerCase().contains(q) || t.artist.toLowerCase().contains(q))
+            .toList();
+      }
+      for (var i = plays.length - 1; i >= 0; i--) {
+        out.add(plays[i]);
+      }
+    }
+    return out;
+  }
+
+  int _currentItemCount() {
+    return switch (_tab) {
+      0 => _localVisible().length,
+      1 => (!_searching && _openPlaylist == null) ? _playlists.length : _remoteVisible().length,
+      2 => _stickVisible().length,
+      _ => _historyVisible().length,
+    };
+  }
+
+  void _scrollToSelected() {
+    if (!_scrollCtrl.hasClients) return;
+    const rowExtent = 62.0;
+    final pos = _scrollCtrl.position;
+    final itemTop = _selectedIndex * rowExtent;
+    final itemBottom = itemTop + rowExtent;
+    final viewTop = pos.pixels;
+    final viewBottom = viewTop + pos.viewportDimension;
+    double? target;
+    if (itemTop < viewTop + rowExtent) {
+      target = (itemTop - rowExtent).clamp(0.0, pos.maxScrollExtent);
+    } else if (itemBottom > viewBottom - rowExtent) {
+      target = (itemBottom - pos.viewportDimension + rowExtent).clamp(0.0, pos.maxScrollExtent);
+    }
+    if (target != null) {
+      _scrollCtrl.jumpTo(target);
+    }
+  }
+
+  void _onMidiCmd(LibraryMidiCmd cmd) {
+    if (!mounted) return;
+    switch (cmd) {
+      case LibraryMidiCmd.toggle:
+        Navigator.pop(context);
+      case LibraryMidiCmd.up:
+        final count = _currentItemCount();
+        if (count == 0) return;
+        setState(() {
+          _selectedIndex = (_selectedIndex - 1).clamp(0, count - 1);
+        });
+        _scrollToSelected();
+      case LibraryMidiCmd.down:
+        final count = _currentItemCount();
+        if (count == 0) return;
+        setState(() {
+          _selectedIndex = (_selectedIndex + 1).clamp(0, count - 1);
+        });
+        _scrollToSelected();
+      case LibraryMidiCmd.prevTab:
+        if (_tab == 1 && _openPlaylist != null) {
+          setState(() {
+            _openPlaylist = null;
+            _remote = [];
+            _selectedIndex = 0;
+          });
+          if (_playlists.isEmpty) _loadPlaylists();
+        } else {
+          _selectTab((_tab + _tabs.length - 1) % _tabs.length);
+        }
+      case LibraryMidiCmd.nextTab:
+        _selectTab((_tab + 1) % _tabs.length);
+      case LibraryMidiCmd.loadA:
+        _midiActivateSelected(0);
+      case LibraryMidiCmd.loadB:
+        _midiActivateSelected(1);
+    }
+  }
+
+  void _midiActivateSelected(int deck) {
+    if (widget.dj.loadingDeck != null || _remoteBusyId != null || _stickBusy) return;
+    switch (_tab) {
+      case 0:
+        final tracks = _localVisible();
+        if (tracks.isEmpty) return;
+        final idx = _selectedIndex.clamp(0, tracks.length - 1);
+        _loadLocal(tracks[idx], deck);
+      case 1:
+        if (!_searching && _openPlaylist == null) {
+          if (_playlists.isEmpty) return;
+          final idx = _selectedIndex.clamp(0, _playlists.length - 1);
+          _selectedIndex = 0;
+          _openRemotePlaylist(_playlists[idx]);
+        } else {
+          final remote = _remoteVisible();
+          if (remote.isEmpty) return;
+          final idx = _selectedIndex.clamp(0, remote.length - 1);
+          _loadRemote(remote[idx], deck);
+        }
+      case 2:
+        final tracks = _stickVisible();
+        if (tracks.isEmpty) return;
+        final idx = _selectedIndex.clamp(0, tracks.length - 1);
+        _loadStickTrack(tracks[idx], deck);
+      default:
+        final plays = _historyVisible();
+        if (plays.isEmpty) return;
+        final idx = _selectedIndex.clamp(0, plays.length - 1);
+        _loadHistoryTrack(plays[idx], deck);
+    }
   }
 
   Future<void> _hydrateRemoteMeta(List<SubsonicTrack> tracks) async {
@@ -401,7 +542,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     }
     final tracks = _stickVisible();
     final busy = widget.dj.loadingDeck != null || _stickBusy;
+    final sel = _showMidiCursor && tracks.isNotEmpty
+        ? _selectedIndex.clamp(0, tracks.length - 1)
+        : -1;
     return ListView.builder(
+      controller: _scrollCtrl,
       itemCount: tracks.length,
       itemBuilder: (context, i) {
         final t = tracks[i];
@@ -416,6 +561,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           played: widget.dj.playedPaths.contains(t.path),
           durationSec: t.durationSec.toDouble(),
           working: widget.dj.loadingPath == t.path,
+          selected: i == sel,
           onLoad: busy ? null : (deck) => _loadStickTrack(t, deck),
         );
       },
@@ -475,7 +621,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   bool _searchOpen = false;
 
   void _selectTab(int i) {
-    setState(() => _tab = i);
+    setState(() {
+      _tab = i;
+      _selectedIndex = 0;
+    });
+    if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
     // One box serves every tab; back on Local it must show the filter that is
     // actually applied.
     if (i == 0 && _search.text != widget.library.query) {
@@ -530,6 +680,19 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                 _ => _historyList(),
               },
             ),
+            if (_showMidiCursor)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                color: SideDeckTheme.panelAlt,
+                child: Text(
+                  'MIDI: Center white ▲▼ scroll · Far-left Load A · Far-right Load B · 2nd keys Tabs · Center black Close',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 11, color: SideDeckTheme.muted),
+                ),
+              ),
             _bottomNav(),
           ],
         ),
@@ -992,6 +1155,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     bool working = false,
     bool gridUnsure = false,
     bool played = false,
+    bool selected = false,
     Widget? lead,
   }) {
     Future<void> menu(Offset at) async {
@@ -1016,8 +1180,14 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     return InkWell(
       onTapUp: (d) => menu(d.globalPosition),
       onTap: () {},
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 0, 8),
+      child: Container(
+        decoration: selected
+            ? BoxDecoration(
+                color: SideDeckTheme.accentB.withValues(alpha: 0.14),
+                border: Border(left: BorderSide(color: SideDeckTheme.accentB, width: 3)),
+              )
+            : null,
+        padding: EdgeInsets.fromLTRB(selected ? 13 : 16, 8, 0, 8),
         child: Row(
           children: [
             if (lead != null) ...[lead, const SizedBox(width: 10)],
@@ -1096,7 +1266,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         ),
       );
     }
+    final sel = _showMidiCursor && tracks.isNotEmpty
+        ? _selectedIndex.clamp(0, tracks.length - 1)
+        : -1;
     return ListView.builder(
+      controller: _scrollCtrl,
       itemCount: tracks.length,
       itemBuilder: (context, i) {
         final t = tracks[i];
@@ -1112,6 +1286,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           played: widget.dj.playedPaths.contains(t.path),
           durationSec: t.durationMs / 1000.0,
           working: lib.analyzingPath == t.path || widget.dj.loadingPath == t.path,
+          selected: i == sel,
           onLoad: busy ? null : (deck) => _loadLocal(t, deck),
         );
       },
@@ -1129,7 +1304,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         ),
       );
     }
+    final sel = _showMidiCursor && _playlists.isNotEmpty
+        ? _selectedIndex.clamp(0, _playlists.length - 1)
+        : -1;
     return ListView.builder(
+      controller: _scrollCtrl,
       itemCount: _playlists.length,
       itemBuilder: (context, i) {
         final pl = _playlists[i];
@@ -1140,6 +1319,8 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         ].join(' · ');
         return ListTile(
           dense: true,
+          selected: i == sel,
+          selectedTileColor: SideDeckTheme.accentB.withValues(alpha: 0.14),
           leading: const Icon(Icons.queue_music, size: 22),
           title: Text(pl.name, maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: subtitle.isEmpty
@@ -1198,14 +1379,12 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         ),
       );
     }
-    final remote = _sorted(
-      _remote,
-      (t) {
-        final m = _remoteMeta[t.id];
-        return (title: t.title, artist: t.artist, bpm: m?.bpm, key: m?.key);
-      },
-    );
+    final remote = _remoteVisible();
+    final sel = _showMidiCursor && remote.isNotEmpty
+        ? _selectedIndex.clamp(0, remote.length - 1)
+        : -1;
     return ListView.builder(
+      controller: _scrollCtrl,
       itemCount: remote.length,
       itemBuilder: (context, i) {
         final t = remote[i];
@@ -1223,6 +1402,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           gridUnsure: meta?.gridUnsure ?? false,
           durationSec: t.duration.toDouble(),
           working: busyThis,
+          selected: i == sel,
           onLoad: busy ? null : (deck) => _loadRemote(t, deck),
         );
       },
@@ -1310,6 +1490,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     double? lengthOf(String path) => lengths[path];
     final current = HistoryStore.currentSession(widget.dj.history, now);
     final busy = widget.dj.loadingDeck != null || _stickBusy;
+    final flatCount = _historyVisible().length;
+    final sel = _showMidiCursor && flatCount > 0
+        ? _selectedIndex.clamp(0, flatCount - 1)
+        : -1;
+    var playRowIdx = 0;
     final items = <Widget>[];
     for (final s in sessions) {
       var plays = s.tracks;
@@ -1342,6 +1527,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         final t = plays[i];
         final n = s.tracks.indexOf(t) + 1;
         final loadingThis = widget.dj.loadingPath == t.path;
+        final isSel = playRowIdx++ == sel;
         items.add(
           _songRow(
             lead: SizedBox(
@@ -1368,6 +1554,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
             key: t.key >= 0 ? t.key : null,
             durationSec: 0,
             working: loadingThis,
+            selected: isSel,
             onLoad: busy ? null : (deck) => _loadHistoryTrack(t, deck),
           ),
         );
@@ -1378,6 +1565,6 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         child: Text('No played tracks match.', style: TextStyle(color: SideDeckTheme.muted)),
       );
     }
-    return ListView(children: items);
+    return ListView(controller: _scrollCtrl, children: items);
   }
 }

@@ -67,10 +67,40 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopUsbPlayback" -> {
                         usbExecutor.execute {
+                            BluetoothMonitor.stop()
                             UsbPlayer.stop()
                             mainHandler.post { result.success(null) }
                         }
                     }
+                    // Route the USB mixer's return (effects included) to a paired Bluetooth speaker.
+                    "bluetoothOutputDevice" -> result.success(BluetoothMonitor.deviceInfo(this))
+                    "startBluetoothMonitor" -> {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 4713)
+                            result.success(mapOf("ok" to false, "permission" to true))
+                        } else {
+                            val gainDb = (call.argument<Number>("gainDb") ?: 24.0).toDouble()
+                            val appCtx = applicationContext
+                            usbExecutor.execute {
+                                val map = BluetoothMonitor.start(appCtx, gainDb)
+                                mainHandler.post { result.success(map) }
+                            }
+                        }
+                    }
+                    "stopBluetoothMonitor" -> {
+                        usbExecutor.execute {
+                            BluetoothMonitor.stop()
+                            mainHandler.post { result.success(null) }
+                        }
+                    }
+                    "setBluetoothMonitorGain" -> {
+                        val gainDb = (call.argument<Number>("gainDb") ?: 24.0).toDouble()
+                        BluetoothMonitor.setGainDb(gainDb)
+                        result.success(null)
+                    }
+                    "bluetoothMonitorStatus" -> result.success(BluetoothMonitor.status())
                     // Record the USB mixer's return (its mix, effects included).
                     "startRecording" -> {
                         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
@@ -142,12 +172,50 @@ class MainActivity : FlutterActivity() {
                 ),
             )
         }
+        BluetoothMonitor.setStopListener { reason ->
+            hotplug.emit(
+                mapOf(
+                    "event" to "bt_monitor_stopped",
+                    "id" to 0,
+                    "channels" to 0,
+                    "name" to reason,
+                ),
+            )
+        }
         EventChannel(messenger, "sidedeck/usb").setStreamHandler(hotplug)
         val stick = StickAccess(this)
         stickAccess = stick
         MethodChannel(messenger, "sidedeck/stick").setMethodCallHandler(stick)
-        // Debug: stream what a USB MIDI device (the K.O.'s knobs/buttons) sends.
-        EventChannel(messenger, "sidedeck/midi").setStreamHandler(MidiMonitor(this))
+        // USB + BLE MIDI hub (live deck control, MIDI Learn, and raw MIDI monitor).
+        MidiHub.init(this)
+        EventChannel(messenger, "sidedeck/midi").setStreamHandler(MidiHub)
+        MethodChannel(messenger, "sidedeck/midi_ctrl")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "midiDevices" -> result.success(MidiHub.connectedDevices())
+                    "scanBleMidi" -> result.success(MidiHub.startBleScan(this))
+                    "stopBleMidiScan" -> {
+                        MidiHub.stopBleScan()
+                        result.success(null)
+                    }
+                    "connectBleMidi" -> {
+                        val address = call.argument<String>("address") ?: ""
+                        if (address.isEmpty()) {
+                            result.success(mapOf("ok" to false, "error" to "Missing Bluetooth address."))
+                        } else {
+                            MidiHub.connectBle(this, address) { map ->
+                                mainHandler.post { result.success(map) }
+                            }
+                        }
+                    }
+                    "disconnectBleMidi" -> {
+                        val address = call.argument<String>("address") ?: ""
+                        MidiHub.disconnectBle(address)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -157,9 +225,13 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         UsbPlayer.setUnexpectedStopListener(null)
+        BluetoothMonitor.setStopListener(null)
         usbHotplug?.stop()
         usbHotplug = null
+        BluetoothMonitor.stop()
         UsbPlayer.stop()
+        UsbReturnCapture.stopAll()
+        MidiHub.shutdown()
         usbExecutor.shutdownNow()
         super.onDestroy()
     }

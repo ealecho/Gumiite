@@ -8,6 +8,7 @@ import 'package:sidedeck/engine/usb_output.dart';
 import 'package:sidedeck/state/dj_controller.dart';
 import 'package:sidedeck/subsonic/subsonic_client.dart';
 import 'package:sidedeck/theme/sidedeck_theme.dart';
+import 'package:sidedeck/ui/midi_settings_page.dart';
 import 'package:sidedeck/ui/midi_test_page.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -79,7 +80,13 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    widget.dj.addListener(_onDjChanged);
+    widget.dj.refreshBluetoothDevice();
     _load();
+  }
+
+  void _onDjChanged() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _load() async {
@@ -117,6 +124,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    widget.dj.removeListener(_onDjChanged);
     _url.dispose();
     _user.dispose();
     _pass.dispose();
@@ -195,6 +203,97 @@ class _SettingsPageState extends State<SettingsPage> {
               }
             },
           ),
+          if (Platform.isAndroid)
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Output mix to Bluetooth speaker'),
+              subtitle: Text(
+                widget.dj.bluetoothMonitor
+                    ? 'ON — routing ${UsbOutput.deviceLabel(widget.dj.usbDeviceName)}\'s '
+                        'mix (effects included) to '
+                        '${widget.dj.bluetoothDeviceName.isEmpty ? 'Bluetooth' : widget.dj.bluetoothDeviceName}. '
+                        'Expect ~0.2 s wireless delay.'
+                    : widget.dj.bluetoothDeviceName.isNotEmpty
+                        ? 'Send the mixer\'s USB return (with its effects) to '
+                            '${widget.dj.bluetoothDeviceName}. Wireless delay makes cueing on headphones lag.'
+                        : 'Pair and connect a Bluetooth speaker to send the mixer\'s mix '
+                            '(with its effects) to it wirelessly.',
+                style: TextStyle(color: SideDeckTheme.muted, fontSize: 12, height: 1.4),
+              ),
+              value: widget.dj.bluetoothMonitor,
+              onChanged: widget.dj.externalMixer || widget.dj.bluetoothMonitor
+                  ? (v) async {
+                      final messenger = ScaffoldMessenger.of(context);
+                      await widget.dj.setBluetoothMonitor(v);
+                      if (!mounted) return;
+                      setState(() {});
+                      final err = widget.dj.engineError;
+                      if (err != null) {
+                        messenger.showSnackBar(SnackBar(content: Text(err)));
+                        widget.dj.clearError();
+                      }
+                    }
+                  : null,
+            ),
+          if (Platform.isAndroid && (widget.dj.externalMixer || widget.dj.bluetoothMonitor))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Bluetooth output gain', style: TextStyle(fontSize: 14)),
+                      Text(
+                        '+${widget.dj.bluetoothGainDb.round()} dB',
+                        style: TextStyle(
+                          color: SideDeckTheme.muted,
+                          fontSize: 13,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    value: widget.dj.bluetoothGainDb.clamp(0.0, 30.0),
+                    min: 0,
+                    max: 30,
+                    divisions: 30,
+                    label: '+${widget.dj.bluetoothGainDb.round()} dB',
+                    onChanged: (v) => widget.dj.setBluetoothGainDb(v),
+                  ),
+                  Text(
+                    'The EP-136 returns its mix quiet (~−25 dB); +24 dB lifts it to full '
+                    'level with a peak limiter.',
+                    style: TextStyle(color: SideDeckTheme.muted, fontSize: 12, height: 1.4),
+                  ),
+                ],
+              ),
+            ),
+          if (Platform.isAndroid)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                Icons.piano_outlined,
+                color: widget.dj.midiDevices.isNotEmpty && widget.dj.midiEnabled
+                    ? SideDeckTheme.playLit
+                    : null,
+              ),
+              title: const Text('MIDI deck controller'),
+              subtitle: Text(
+                widget.dj.midiDevices.isNotEmpty
+                    ? '${widget.dj.midiEnabled ? 'ON' : 'OFF'} — '
+                        '${widget.dj.midiDevices.map((d) => d.name).join(', ')}'
+                    : 'Connect an M-VAVE FM-1 (Bluetooth or USB MIDI) to control CUE, PLAY, '
+                        'hot cues, loops, and sync while the mixer handles EQ & FX.',
+                style: TextStyle(color: SideDeckTheme.muted, fontSize: 12, height: 1.4),
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => MidiSettingsPage(dj: widget.dj)),
+              ),
+            ),
           // Debug builds only: what does the mixer send back over USB?
           if (kDebugMode && Platform.isAndroid)
             ListTile(

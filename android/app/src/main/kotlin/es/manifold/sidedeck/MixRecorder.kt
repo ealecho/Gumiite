@@ -1,13 +1,7 @@
 ﻿package es.manifold.sidedeck
 
-import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
-import android.media.AudioDeviceInfo
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -22,6 +16,7 @@ import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -32,11 +27,12 @@ import kotlin.math.roundToInt
  * Records a USB mixer's return: the stereo mix it sends back to the phone
  * (on the EP-136 K.O., input channels 1-2, effects included).
  *
- * While recording, the pair is written untouched as 32-bit float to a temp
- * WAV in the app's cache (its header kept current, so a crash leaves a
- * usable file). On stop it is raised to just under full scale (the K.O.
- * sends it ~25-30 dB down), converted to 16-bit and saved as a WAV in
- * Music/Gumiite, then the temp file is deleted.
+ * Uses [UsbReturnCapture] so recording can run alongside live Bluetooth
+ * monitoring. While recording, the pair is written untouched as 32-bit float
+ * to a temp WAV in the app's cache (its header kept current, so a crash leaves
+ * a usable file). On stop it is raised to just under full scale (the K.O. sends
+ * it ~25-30 dB down), converted to 16-bit and saved as a WAV in Music/Gumiite,
+ * then the temp file is deleted.
  */
 object MixRecorder {
     private const val TAG = "sidedeck"
@@ -45,13 +41,53 @@ object MixRecorder {
     private val MAX_GAIN = 10f.pow(36f / 20f) // never more than +36 dB
 
     @Volatile private var running = false
-    private var thread: Thread? = null
+    private var writer: Thread? = null
+    private var queue: ArrayBlockingQueue<ByteArray>? = null
+    private val endSentinel = ByteArray(0)
     @Volatile private var peak = 0f
     @Volatile private var frames = 0L
     @Volatile private var error = ""
     private var startedAtMs = 0L
     private var rate = 48000
     private var deviceName = ""
+    private var startNs = 0L
+    private var lastCheckNs = 0L
+    private var worstLagMs = 0.0
+
+    private val consumer = object : UsbReturnCapture.Consumer {
+        override fun onAudio(stereo: FloatArray, n: Int, sampleRate: Int) {
+            if (!running) return
+            val q = queue ?: return
+            val outBuf = ByteBuffer.allocate(n * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
+            var p = peak
+            for (i in 0 until n) {
+                val l = stereo[i * 2]
+                val r = stereo[i * 2 + 1]
+                p = max(p, max(abs(l), abs(r)))
+                outBuf.putFloat(l).putFloat(r)
+            }
+            peak = p
+            if (!q.offer(outBuf.array())) {
+                Log.w(TAG, "mix recorder: writer behind, dropped $n frames at ${"%.2f".format(frames.toDouble() / sampleRate)} s")
+            }
+            frames += n
+            val now = System.nanoTime()
+            if (now - lastCheckNs > 1_000_000_000L) {
+                lastCheckNs = now
+                val lagMs = (now - startNs) / 1e6 - frames * 1000.0 / sampleRate
+                if (lagMs > worstLagMs + 20) {
+                    Log.w(TAG, "mix recorder: input fell behind by ${"%.0f".format(lagMs)} ms at ${"%.2f".format(frames.toDouble() / sampleRate)} s")
+                    worstLagMs = lagMs
+                }
+            }
+        }
+
+        override fun onStopped(reason: String) {
+            error = reason
+            running = false
+            queue?.offer(endSentinel)
+        }
+    }
 
     fun status(): Map<String, Any> = mapOf(
         "recording" to running,
@@ -62,175 +98,94 @@ object MixRecorder {
         "device" to deviceName,
     )
 
-    private fun usbInput(am: AudioManager): AudioDeviceInfo? =
-        am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-        }
-
-    /** All of the device's input channels by index, widest that opens first. */
-    @SuppressLint("MissingPermission") // checked by the caller
-    private fun open(device: AudioDeviceInfo, rate: Int): AudioRecord? {
-        val widest = max(
-            device.channelCounts.maxOrNull() ?: 0,
-            Integer.bitCount(device.channelIndexMasks.maxOrNull() ?: 0),
-        )
-        for (ch in listOf(widest, 8, 4, 2).filter { it in 2..16 }.distinct()) {
-            for (src in listOf(MediaRecorder.AudioSource.UNPROCESSED, MediaRecorder.AudioSource.DEFAULT)) {
-                try {
-                    val format = AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .setSampleRate(rate)
-                        .setChannelIndexMask((1 shl ch) - 1)
-                        .build()
-                    val r = AudioRecord.Builder()
-                        .setAudioSource(src)
-                        .setAudioFormat(format)
-                        .setBufferSizeInBytes(rate * ch * 4 * 2) // 2 s
-                        .build()
-                    if (r.state == AudioRecord.STATE_INITIALIZED) {
-                        r.setPreferredDevice(device)
-                        return r
-                    }
-                    r.release()
-                } catch (_: Exception) {
-                }
-            }
-        }
-        return null
-    }
-
     @Synchronized
     fun start(context: Context): Map<String, Any> {
         if (running) return mapOf("ok" to true)
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val device = usbInput(am)
-            ?: return mapOf("ok" to false, "error" to "No USB audio input. Plug in the mixer first.")
         // A float take runs ~23 MB a minute until it is saved.
         if (context.cacheDir.usableSpace < 1_000_000_000L) {
             return mapOf("ok" to false, "error" to "Less than 1 GB free: not enough room to record.")
         }
-        rate = device.sampleRates.firstOrNull { it == 48000 } ?: 48000
-        val r = open(device, rate)
-            ?: return mapOf("ok" to false, "error" to "Could not open the mixer's USB input.")
-        val channels = r.channelCount
-        deviceName = device.productName?.toString() ?: ""
         val temp = File(context.cacheDir, TEMP)
         val out = RandomAccessFile(temp, "rw")
         out.setLength(0)
-        out.write(header(0, 2, rate, 4))
+        // Hold 20 s of 10 ms chunks so storage stalls never block capture.
+        val q = ArrayBlockingQueue<ByteArray>(2000)
+        queue = q
         peak = 0f
         frames = 0
         error = ""
         startedAtMs = System.currentTimeMillis()
+        startNs = System.nanoTime()
+        lastCheckNs = startNs
+        worstLagMs = 0.0
         running = true
-        try {
-            r.startRecording()
-        } catch (e: Exception) {
+
+        val res = UsbReturnCapture.attach(context, consumer)
+        if (!res.ok) {
             running = false
-            r.release()
+            queue = null
             out.close()
             temp.delete()
-            return mapOf("ok" to false, "error" to "Could not start recording: ${e.message}")
+            return mapOf("ok" to false, "error" to res.error)
         }
-        Log.i(TAG, "mix recorder: ${channels}ch from ${r.routedDevice?.productName} @$rate")
-        thread = Thread({ loop(r, out, channels) }, "sidedeck-rec").apply { start() }
-        return mapOf("ok" to true, "channels" to channels, "device" to deviceName)
+        rate = res.rate
+        deviceName = res.device
+        out.write(header(0, 2, rate, 4))
+        val sampleRate = rate
+        writer = Thread({ writeLoop(out, q, sampleRate) }, "sidedeck-rec-write").apply { start() }
+        Log.i(TAG, "mix recorder: ${res.channels}ch from $deviceName @$rate")
+        return mapOf("ok" to true, "channels" to res.channels, "device" to deviceName)
     }
 
-    private fun loop(r: AudioRecord, out: RandomAccessFile, channels: Int) {
-        // Below playback (URGENT_AUDIO): a late recorder only risks its own
-        // buffer, which holds 2 s; a late player is a tick on the mixer.
+    private fun writeLoop(out: RandomAccessFile, q: ArrayBlockingQueue<ByteArray>, rate: Int) {
+        var written = 0L
+        var sinceHeader = 0L
         try {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
-        } catch (_: Exception) {}
-        val chunkFrames = rate / 20
-        val inBuf = FloatArray(chunkFrames * channels)
-        // Storage writes on their own thread, so a slow write never makes the
-        // reader miss audio.
-        val queue = java.util.concurrent.ArrayBlockingQueue<ByteArray>(400) // 20 s
-        val end = ByteArray(0)
-        val writer = Thread({
-            var written = 0L
-            var sinceHeader = 0L
-            try {
-                while (true) {
-                    val chunk = queue.take()
-                    if (chunk === end) break
-                    out.write(chunk)
-                    written += chunk.size / 8
-                    sinceHeader += chunk.size / 8
-                    if (sinceHeader >= rate * 5L) {
-                        // Keep the header current so the temp file plays after a crash.
-                        sinceHeader = 0
-                        val pos = out.filePointer
-                        out.seek(0)
-                        out.write(header(dataBytes(written, 2, 4), 2, rate, 4))
-                        out.seek(pos)
-                    }
-                }
-            } catch (e: Exception) {
-                error = "Could not write the recording: ${e.message}"
-                running = false
-            } finally {
-                try {
+            while (true) {
+                val chunk = q.take()
+                if (chunk === endSentinel) break
+                out.write(chunk)
+                val n = chunk.size / 8
+                written += n
+                sinceHeader += n
+                if (sinceHeader >= rate * 5L) {
+                    // Keep the header current so the temp file plays after a crash.
+                    sinceHeader = 0
+                    val pos = out.filePointer
                     out.seek(0)
                     out.write(header(dataBytes(written, 2, 4), 2, rate, 4))
-                    out.close()
-                } catch (_: Exception) {}
-            }
-        }, "sidedeck-rec-write").apply { start() }
-        val startNs = System.nanoTime()
-        var lastCheck = startNs
-        var worstLagMs = 0.0
-        try {
-            while (running) {
-                val got = r.read(inBuf, 0, inBuf.size, AudioRecord.READ_BLOCKING)
-                if (got < 0) {
-                    error = "The mixer's USB input stopped (error $got)."
-                    break
-                }
-                if (got == 0) continue
-                val n = got / channels
-                val outBuf = ByteBuffer.allocate(n * 2 * 4).order(ByteOrder.LITTLE_ENDIAN)
-                var p = peak
-                for (i in 0 until n) {
-                    val l = inBuf[i * channels]
-                    val rr = inBuf[i * channels + 1]
-                    p = max(p, max(abs(l), abs(rr)))
-                    outBuf.putFloat(l).putFloat(rr)
-                }
-                peak = p
-                if (!queue.offer(outBuf.array())) {
-                    Log.w(TAG, "mix recorder: writer behind, dropped ${n} frames at ${"%.2f".format(frames.toDouble() / rate)} s")
-                }
-                frames += n
-                // Audio missing from the input shows as frames falling behind the clock.
-                val now = System.nanoTime()
-                if (now - lastCheck > 1_000_000_000L) {
-                    lastCheck = now
-                    val lagMs = (now - startNs) / 1e6 - frames * 1000.0 / rate
-                    if (lagMs > worstLagMs + 20) {
-                        Log.w(TAG, "mix recorder: input fell behind by ${"%.0f".format(lagMs)} ms at ${"%.2f".format(frames.toDouble() / rate)} s")
-                        worstLagMs = lagMs
-                    }
+                    out.seek(pos)
                 }
             }
         } catch (e: Exception) {
-            error = "Recording failed: ${e.message}"
-        } finally {
-            try { r.stop() } catch (_: Exception) {}
-            r.release()
-            queue.put(end)
-            writer.join()
+            error = "Could not write the recording: ${e.message}"
             running = false
+            UsbReturnCapture.detach(consumer)
+        } finally {
+            try {
+                out.seek(0)
+                out.write(header(dataBytes(written, 2, 4), 2, rate, 4))
+                out.close()
+            } catch (_: Exception) {}
         }
     }
 
     /** Stop and save. Blocking (the save pass reads the whole take): call off the UI thread. */
     fun stop(context: Context): Map<String, Any> {
-        running = false
-        thread?.join(15000) // the writer flushes its queue first
-        thread = null
+        val w: Thread?
+        val q: ArrayBlockingQueue<ByteArray>?
+        synchronized(this) {
+            running = false
+            UsbReturnCapture.detach(consumer)
+            w = writer
+            writer = null
+            q = queue
+            queue = null
+        }
+        if (q != null) {
+            try { q.put(endSentinel) } catch (_: InterruptedException) {}
+        }
+        try { w?.join(15000) } catch (_: InterruptedException) {}
         return finish(context)
     }
 

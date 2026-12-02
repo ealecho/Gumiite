@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -27,6 +29,7 @@ class _HomePageState extends State<HomePage> {
   bool _mixerHidden = false;
   bool _mixerDialogOpen = false;
   BuildContext? _mixerDialogContext;
+  StreamSubscription<LibraryMidiCmd>? _libMidiSub;
 
   /// Only call from widgets built after a successful boot.
   DjController get _djReady => _dj!;
@@ -41,6 +44,12 @@ class _HomePageState extends State<HomePage> {
       final dj = DjController();
       final library = LibraryController();
       dj.addListener(_onDjChanged);
+      _libMidiSub = dj.libraryMidiCommands.listen((cmd) {
+        if (!mounted || cmd != LibraryMidiCmd.toggle) return;
+        if (dj.libraryOpen) return;
+        if (ModalRoute.of(context)?.isCurrent != true) return;
+        _openLibrary();
+      });
       _dj = dj;
       _library = library;
     } catch (e, st) {
@@ -50,6 +59,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _libMidiSub?.cancel();
     final dj = _dj;
     if (dj != null) {
       dj.removeListener(_onDjChanged);
@@ -160,39 +170,45 @@ class _HomePageState extends State<HomePage> {
     final dj = _dj;
     final library = _library;
     if (dj == null || library == null) return;
+    if (dj.libraryOpen) return;
+    dj.setLibraryOpen(true);
     // A bottom sheet drops the top inset, so the tray would run under an
     // upright phone's camera cutout; hand it the home screen's.
     final topInset = MediaQuery.paddingOf(context).top;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: false,
-      backgroundColor: Colors.transparent,
-      builder: (context) {
-        return FractionallySizedBox(
-          heightFactor: 1,
-          child: MediaQuery.removePadding(
-            context: context,
-            removeLeft: true,
-            removeRight: true,
-            child: ColoredBox(
-              color: SideDeckTheme.panel,
-              child: Padding(
-                padding: EdgeInsets.only(top: topInset),
-                child: LibraryOverlay(
-                  dj: dj,
-                  library: library,
-                  onOpenSettings: () async {
-                    Navigator.pop(context);
-                    await _openSettings();
-                  },
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: false,
+        backgroundColor: Colors.transparent,
+        builder: (context) {
+          return FractionallySizedBox(
+            heightFactor: 1,
+            child: MediaQuery.removePadding(
+              context: context,
+              removeLeft: true,
+              removeRight: true,
+              child: ColoredBox(
+                color: SideDeckTheme.panel,
+                child: Padding(
+                  padding: EdgeInsets.only(top: topInset),
+                  child: LibraryOverlay(
+                    dj: dj,
+                    library: library,
+                    onOpenSettings: () async {
+                      Navigator.pop(context);
+                      await _openSettings();
+                    },
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-      },
-    );
+          );
+        },
+      );
+    } finally {
+      dj.setLibraryOpen(false);
+    }
   }
 
   @override

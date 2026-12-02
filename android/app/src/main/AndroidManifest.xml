@@ -6,8 +6,17 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Recording a USB mixer's return (its mix) needs it. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Scanning for and connecting to Bluetooth LE MIDI controllers (e.g. M-VAVE FM-1). -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
-    <!-- Reading a USB mixer's knobs and buttons (MIDI). -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <!-- Reading a USB or BLE MIDI controller's keys, buttons, and knobs. -->
     <uses-feature android:name="android.software.midi" android:required="false" />
 
     <application

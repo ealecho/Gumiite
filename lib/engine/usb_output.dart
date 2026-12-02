@@ -34,7 +34,8 @@ class UsbHotplugEvent {
     required this.name,
   });
 
-  /// Native payload: `attached`, `detached`, or `playback_stopped`.
+  /// Native payload: `attached`, `detached`, `playback_stopped`,
+  /// `bt_attached`, `bt_detached`, or `bt_monitor_stopped`.
   final String kind;
   final int id;
   final int channels;
@@ -43,6 +44,9 @@ class UsbHotplugEvent {
   bool get attached => kind == 'attached';
   bool get detached => kind == 'detached';
   bool get playbackStopped => kind == 'playback_stopped';
+  bool get btAttached => kind == 'bt_attached';
+  bool get btDetached => kind == 'bt_detached';
+  bool get btMonitorStopped => kind == 'bt_monitor_stopped';
 }
 
 class UsbMixerOffer {

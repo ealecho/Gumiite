@@ -21,16 +21,25 @@ class UsbHotplug(context: Context) : EventChannel.StreamHandler {
     private val callback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
             for (d in added) {
-                if (!UsbDevices.isUsbOutput(d)) continue
-                val channels = UsbDevices.maxChannels(am, d)
-                if (channels < UsbDevices.MIN_MIXER_CHANNELS) continue
-                emit(UsbDevices.payload(d, channels, "attached"))
+                if (UsbDevices.isUsbOutput(d)) {
+                    val channels = UsbDevices.maxChannels(am, d)
+                    if (channels >= UsbDevices.MIN_MIXER_CHANNELS) {
+                        emit(UsbDevices.payload(d, channels, "attached"))
+                    }
+                } else if (BluetoothMonitor.isBluetoothOutput(d)) {
+                    emit(UsbDevices.payload(d, 2, "bt_attached"))
+                }
             }
         }
 
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
             for (d in removed) {
-                if (UsbDevices.isUsbOutput(d)) emit(UsbDevices.payload(d, 0, "detached"))
+                if (UsbDevices.isUsbOutput(d)) {
+                    emit(UsbDevices.payload(d, 0, "detached"))
+                } else if (BluetoothMonitor.isBluetoothOutput(d)) {
+                    BluetoothMonitor.onBluetoothDeviceRemoved(d.id)
+                    emit(UsbDevices.payload(d, 0, "bt_detached"))
+                }
             }
         }
     }

@@ -7,8 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sidedeck/engine/analysis_cache.dart';
 import 'package:sidedeck/engine/auto_cue.dart';
+import 'package:sidedeck/engine/bluetooth_monitor.dart';
 import 'package:sidedeck/engine/cue_store.dart';
 import 'package:sidedeck/engine/history_store.dart';
+import 'package:sidedeck/engine/midi_controller.dart';
 import 'package:sidedeck/engine/mix_recorder.dart';
 import 'package:sidedeck/engine/music_utils.dart' as music;
 import 'package:sidedeck/engine/music_utils.dart' show KeyNotation;
@@ -16,6 +18,8 @@ import 'package:sidedeck/engine/native_engine.dart';
 import 'package:sidedeck/engine/track_analyzer.dart';
 import 'package:sidedeck/engine/usb_output.dart';
 import 'package:sidedeck/rekordbox/rekordbox_store.dart';
+
+enum LibraryMidiCmd { toggle, up, down, loadA, loadB, prevTab, nextTab }
 
 class DeckState {
   String? path;
@@ -91,6 +95,9 @@ class DjController extends ChangeNotifier {
     _loadHistory();
     _loadTempoPrefs();
     _loadScreenPrefs();
+    _loadBluetoothPrefs();
+    refreshBluetoothDevice();
+    _initMidi();
     _recoverRecording();
   }
 
@@ -513,6 +520,58 @@ class DjController extends ChangeNotifier {
   String usbDeviceName = '';
   int usbDeviceId = 0;
   UsbMixerOffer? mixerOffer;
+  bool bluetoothMonitor = false;
+  String bluetoothDeviceName = '';
+  double bluetoothGainDb = 24.0;
+
+  // MIDI deck control (USB + BLE MIDI, e.g. M-VAVE FM-1 running Groove OS).
+  bool midiEnabled = true;
+  MidiMapping midiMapping = MidiMapping.fm1Preset();
+  List<MidiDeviceEntry> midiDevices = const [];
+  BleScanState midiBleScan = const BleScanState(scanning: false, devices: []);
+  MidiAction? midiLearnAction;
+  bool midiLearnFm1Base = false;
+  MidiMessage? lastMidiMessage;
+  String lastBleMidiAddress = '';
+  String lastBleMidiName = '';
+  StreamSubscription<MidiMessage>? _midiMsgSub;
+  StreamSubscription<List<MidiDeviceEntry>>? _midiDevSub;
+  StreamSubscription<BleScanState>? _midiScanSub;
+  final Map<int, bool> _ccHigh = {};
+  bool libraryOpen = false;
+  final StreamController<LibraryMidiCmd> _libraryMidiCtrl =
+      StreamController<LibraryMidiCmd>.broadcast();
+  Timer? _libScrollDelay;
+  Timer? _libScrollRepeat;
+
+  Stream<LibraryMidiCmd> get libraryMidiCommands => _libraryMidiCtrl.stream;
+
+  void setLibraryOpen(bool open) {
+    libraryOpen = open;
+    if (!open) _stopLibraryScroll();
+  }
+
+  void _startLibraryScroll(LibraryMidiCmd dir) {
+    _stopLibraryScroll();
+    _libraryMidiCtrl.add(dir);
+    _libScrollDelay = Timer(const Duration(milliseconds: 300), () {
+      _libScrollRepeat = Timer.periodic(const Duration(milliseconds: 90), (_) {
+        if (!libraryOpen) {
+          _stopLibraryScroll();
+          return;
+        }
+        _libraryMidiCtrl.add(dir);
+      });
+    });
+  }
+
+  void _stopLibraryScroll() {
+    _libScrollDelay?.cancel();
+    _libScrollDelay = null;
+    _libScrollRepeat?.cancel();
+    _libScrollRepeat = null;
+  }
+
   String? engineError;
   int? loadingDeck;
   String? loadingTitle;
@@ -532,6 +591,343 @@ class DjController extends ChangeNotifier {
       _onUsbPlaybackStopped(event);
     } else if (event.detached) {
       _onUsbDetached(event);
+    } else if (event.btAttached) {
+      if (event.name.isNotEmpty) {
+        bluetoothDeviceName = event.name;
+        notifyListeners();
+      } else {
+        refreshBluetoothDevice();
+      }
+    } else if (event.btDetached) {
+      refreshBluetoothDevice();
+    } else if (event.btMonitorStopped) {
+      if (bluetoothMonitor) {
+        bluetoothMonitor = false;
+        engineError = event.name.isNotEmpty
+            ? event.name
+            : 'Bluetooth speaker output stopped.';
+        notifyListeners();
+      }
+      refreshBluetoothDevice();
+    }
+  }
+
+  static const _btGainPref = 'bt_monitor_gain_db';
+
+  Future<void> _loadBluetoothPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getDouble(_btGainPref);
+    if (saved != null) {
+      bluetoothGainDb = saved.clamp(0.0, 36.0);
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshBluetoothDevice() async {
+    if (!Platform.isAndroid) return;
+    final info = await BluetoothMonitor.find();
+    final next = info?.name ?? '';
+    if (next != bluetoothDeviceName) {
+      bluetoothDeviceName = next;
+      notifyListeners();
+    }
+  }
+
+  Future<void> setBluetoothMonitor(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    if (!enabled) {
+      await BluetoothMonitor.stop();
+      bluetoothMonitor = false;
+      engineError = null;
+      notifyListeners();
+      return;
+    }
+    if (!externalMixer) {
+      engineError = 'Turn on Use external mixer first.';
+      notifyListeners();
+      return;
+    }
+    final r = await BluetoothMonitor.start(gainDb: bluetoothGainDb);
+    if (r['permission'] == true) {
+      bluetoothMonitor = false;
+      engineError = 'Allow recording audio, then turn on Bluetooth output again.';
+    } else if (r['ok'] == true) {
+      bluetoothMonitor = true;
+      final name = '${r['device'] ?? ''}';
+      if (name.isNotEmpty) bluetoothDeviceName = name;
+      engineError = null;
+    } else {
+      bluetoothMonitor = false;
+      engineError = '${r['error'] ?? 'Could not start Bluetooth output.'}';
+    }
+    notifyListeners();
+  }
+
+  Future<void> setBluetoothGainDb(double db) async {
+    bluetoothGainDb = db.clamp(0.0, 36.0);
+    if (bluetoothMonitor) {
+      await BluetoothMonitor.setGainDb(bluetoothGainDb);
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_btGainPref, bluetoothGainDb);
+  }
+
+  static const _midiEnabledPref = 'midi_enabled';
+  static const _midiMappingPref = 'midi_mapping_v4';
+  static const _midiLastBleAddrPref = 'midi_last_ble_addr';
+  static const _midiLastBleNamePref = 'midi_last_ble_name';
+
+  void _initMidi() {
+    _loadMidiPrefs();
+    if (!Platform.isAndroid) return;
+    final svc = MidiService.instance;
+    midiDevices = svc.currentDevices;
+    midiBleScan = svc.currentBleScan;
+    _midiDevSub = svc.devicesStream.listen((devs) {
+      midiDevices = devs;
+      notifyListeners();
+    });
+    _midiScanSub = svc.bleScanStream.listen((scan) {
+      midiBleScan = scan;
+      notifyListeners();
+    });
+    _midiMsgSub = svc.messages.listen(_onMidiMessage);
+  }
+
+  Future<void> _loadMidiPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    midiEnabled = prefs.getBool(_midiEnabledPref) ?? true;
+    final saved = MidiMapping.fromJsonString(prefs.getString(_midiMappingPref));
+    if (saved != null) midiMapping = saved;
+    lastBleMidiAddress = prefs.getString(_midiLastBleAddrPref) ?? '';
+    lastBleMidiName = prefs.getString(_midiLastBleNamePref) ?? '';
+    notifyListeners();
+  }
+
+  Future<void> setMidiEnabled(bool on) async {
+    midiEnabled = on;
+    if (!on) {
+      midiLearnAction = null;
+      _ccHigh.clear();
+    }
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_midiEnabledPref, on);
+  }
+
+  void startMidiLearn(MidiAction? action) {
+    midiLearnFm1Base = false;
+    midiLearnAction = action;
+    notifyListeners();
+  }
+
+  void startMidiLearnFm1Base(bool active) {
+    midiLearnAction = null;
+    midiLearnFm1Base = active;
+    notifyListeners();
+  }
+
+  Future<void> setMidiBinding(MidiAction action, MidiBinding? binding) async {
+    midiMapping = midiMapping.withBinding(action, binding);
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_midiMappingPref, midiMapping.toJsonString());
+  }
+
+  Future<void> applyFm1MidiPreset({int baseNote = 53}) async {
+    midiMapping = MidiMapping.fm1Preset(baseNote: baseNote);
+    midiLearnAction = null;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_midiMappingPref, midiMapping.toJsonString());
+  }
+
+  Future<void> clearMidiBindings() async {
+    midiMapping = MidiMapping.empty();
+    midiLearnAction = null;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_midiMappingPref, midiMapping.toJsonString());
+  }
+
+  Future<Map<String, dynamic>> scanBleMidi() => MidiService.instance.scanBleMidi();
+
+  Future<void> stopBleMidiScan() => MidiService.instance.stopBleMidiScan();
+
+  Future<Map<String, dynamic>> connectBleMidi(String address, {String? name}) async {
+    final res = await MidiService.instance.connectBleMidi(address);
+    if (res['ok'] == true) {
+      lastBleMidiAddress = '${res['address'] ?? address}';
+      lastBleMidiName = '${res['name'] ?? name ?? address}';
+      notifyListeners();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_midiLastBleAddrPref, lastBleMidiAddress);
+      await prefs.setString(_midiLastBleNamePref, lastBleMidiName);
+    }
+    return res;
+  }
+
+  Future<void> disconnectBleMidi({String address = ''}) =>
+      MidiService.instance.disconnectBleMidi(address: address);
+
+  void _onMidiMessage(MidiMessage msg) {
+    lastMidiMessage = msg;
+    if (midiLearnFm1Base) {
+      if (msg.isNoteOn) {
+        midiLearnFm1Base = false;
+        applyFm1MidiPreset(baseNote: msg.d1);
+      }
+      return;
+    }
+    final learning = midiLearnAction;
+    if (learning != null) {
+      MidiBinding? learned;
+      if (msg.isNoteOn) {
+        learned = MidiBinding(
+          kind: MidiBindingKind.note,
+          channel: msg.channel,
+          number: msg.d1,
+        );
+      } else if (msg.isCc && msg.d2 >= 64) {
+        learned = MidiBinding(
+          kind: MidiBindingKind.cc,
+          channel: msg.channel,
+          number: msg.d1,
+        );
+      }
+      if (learned != null) {
+        midiLearnAction = null;
+        setMidiBinding(learning, learned);
+      }
+      return;
+    }
+
+    if (!midiEnabled) {
+      if (msg.isNoteOn || msg.isCc) notifyListeners();
+      return;
+    }
+    final actions = midiMapping.actionsFor(msg);
+    if (actions.isEmpty) {
+      if (msg.isNoteOn || msg.isCc) notifyListeners();
+      return;
+    }
+
+    bool? pressed;
+    if (msg.isNoteOn) {
+      pressed = true;
+    } else if (msg.isNoteOff) {
+      pressed = false;
+    } else if (msg.isCc) {
+      final key = (msg.channel << 8) | msg.d1;
+      final high = msg.d2 >= 64;
+      final prev = _ccHigh[key] ?? false;
+      _ccHigh[key] = high;
+      if (high == prev) return;
+      pressed = high;
+    }
+    if (pressed == null) return;
+
+    for (final action in actions) {
+      _runMidiAction(action, pressed: pressed);
+    }
+  }
+
+  void _runMidiAction(MidiAction action, {required bool pressed}) {
+    // While the Library sheet is open, reuse the center + outer keys to browse
+    // and load without accidentally hitting CUE/Hot Cues on a live playing deck.
+    if (libraryOpen) {
+      switch (action) {
+        case MidiAction.toggleLibrary:
+          if (pressed) _libraryMidiCtrl.add(LibraryMidiCmd.toggle);
+        case MidiAction.deckAJumpForward:
+          pressed ? _startLibraryScroll(LibraryMidiCmd.up) : _stopLibraryScroll();
+        case MidiAction.deckBJumpForward:
+          pressed ? _startLibraryScroll(LibraryMidiCmd.down) : _stopLibraryScroll();
+        case MidiAction.deckACue:
+          if (pressed) _libraryMidiCtrl.add(LibraryMidiCmd.loadA);
+        case MidiAction.deckBCue:
+          if (pressed) _libraryMidiCtrl.add(LibraryMidiCmd.loadB);
+        case MidiAction.deckAPlay:
+          if (pressed) _libraryMidiCtrl.add(LibraryMidiCmd.prevTab);
+        case MidiAction.deckBPlay:
+          if (pressed) _libraryMidiCtrl.add(LibraryMidiCmd.nextTab);
+        default:
+          break;
+      }
+      return;
+    }
+
+    if (!pressed && !action.isHold) return;
+    switch (action) {
+      case MidiAction.deckACue:
+        pressed ? cueDown(0) : cueUp(0);
+      case MidiAction.deckBCue:
+        pressed ? cueDown(1) : cueUp(1);
+      case MidiAction.deckAPlay:
+        playPause(0);
+      case MidiAction.deckBPlay:
+        playPause(1);
+      case MidiAction.deckAHotCueA:
+        hotCue(0, 0);
+      case MidiAction.deckAHotCueB:
+        hotCue(0, 1);
+      case MidiAction.deckAHotCueC:
+        hotCue(0, 2);
+      case MidiAction.deckAHotCueD:
+        hotCue(0, 3);
+      case MidiAction.deckBHotCueA:
+        hotCue(1, 0);
+      case MidiAction.deckBHotCueB:
+        hotCue(1, 1);
+      case MidiAction.deckBHotCueC:
+        hotCue(1, 2);
+      case MidiAction.deckBHotCueD:
+        hotCue(1, 3);
+      case MidiAction.deckASync:
+        toggleSync(0);
+      case MidiAction.deckBSync:
+        toggleSync(1);
+      case MidiAction.deckALoopToggle:
+        setLoop(0, !deckA.loopEnabled);
+      case MidiAction.deckBLoopToggle:
+        setLoop(1, !deckB.loopEnabled);
+      case MidiAction.deckALoopHalf:
+        halfLoop(0);
+      case MidiAction.deckBLoopHalf:
+        halfLoop(1);
+      case MidiAction.deckALoopDouble:
+        doubleLoop(0);
+      case MidiAction.deckBLoopDouble:
+        doubleLoop(1);
+      case MidiAction.deckAJumpBack:
+        jump(0, -1);
+      case MidiAction.deckBJumpBack:
+        jump(1, -1);
+      case MidiAction.deckAJumpForward:
+        jump(0, 1);
+      case MidiAction.deckBJumpForward:
+        jump(1, 1);
+      case MidiAction.deckANudgeSlow:
+        pressed ? startNudge(0, faster: false) : endNudge(0);
+      case MidiAction.deckANudgeFast:
+        pressed ? startNudge(0, faster: true) : endNudge(0);
+      case MidiAction.deckBNudgeSlow:
+        pressed ? startNudge(1, faster: false) : endNudge(1);
+      case MidiAction.deckBNudgeFast:
+        pressed ? startNudge(1, faster: true) : endNudge(1);
+      case MidiAction.deckABpmDown:
+        nudgeBpm(0, -0.1);
+      case MidiAction.deckABpmUp:
+        nudgeBpm(0, 0.1);
+      case MidiAction.deckBBpmDown:
+        nudgeBpm(1, -0.1);
+      case MidiAction.deckBBpmUp:
+        nudgeBpm(1, 0.1);
+      case MidiAction.toggleLibrary:
+        _libraryMidiCtrl.add(LibraryMidiCmd.toggle);
+      case MidiAction.toggleRec:
+        toggleRecording();
     }
   }
 
@@ -1417,6 +1813,7 @@ class DjController extends ChangeNotifier {
     var usbChannels = 4;
     usbDeviceName = '';
     usbDeviceId = 0;
+    bluetoothMonitor = false;
     await UsbOutput.stopPlayback();
     if (enabled) {
       final usb = await UsbOutput.find();
@@ -1471,9 +1868,15 @@ class DjController extends ChangeNotifier {
   @override
   void dispose() {
     _usbSub?.cancel();
+    _midiMsgSub?.cancel();
+    _midiDevSub?.cancel();
+    _midiScanSub?.cancel();
+    _stopLibraryScroll();
+    _libraryMidiCtrl.close();
     _recordPoll?.cancel();
     // Save a take still running when the app closes.
     if (recording) MixRecorder.stop();
+    if (bluetoothMonitor) BluetoothMonitor.stop();
     _ticker.cancel();
     _dropPendingSeek(0);
     _dropPendingSeek(1);
