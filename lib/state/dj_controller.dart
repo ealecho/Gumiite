@@ -292,6 +292,7 @@ class DjController extends ChangeNotifier {
     fullWaveform = prefs.getBool('full_waveform') ?? false;
     showHotCues = prefs.getBool('show_hot_cues') ?? true;
     autoCue = prefs.getBool('auto_cue') ?? true;
+    loadLock = prefs.getBool('load_lock') ?? true;
     showGridButton = prefs.getBool('show_grid_button') ?? false;
     showQuantizeButton = prefs.getBool('show_quantize_button') ?? false;
     notifyListeners();
@@ -1037,6 +1038,12 @@ class DjController extends ChangeNotifier {
     String? artist,
     String? openPath,
   }) async {
+    if (isLoadLocked(deckIndex)) {
+      final label = deckIndex == 0 ? 'A' : 'B';
+      engineError = 'Deck $label is playing (Load Lock). Pause it first.';
+      notifyListeners();
+      return false;
+    }
     if (!_loadingDecks.add(deckIndex)) return false;
     try {
       return await _loadFile(deckIndex, path, title: title, artist: artist, openPath: openPath);
@@ -1223,6 +1230,19 @@ class DjController extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('auto_cue', on);
+  }
+
+  /// Settings → Deck buttons → Load lock (CDJ-style: blocks loading onto a
+  /// deck that is currently playing).
+  bool loadLock = true;
+
+  bool isLoadLocked(int deckIndex) => loadLock && deck(deckIndex).playing;
+
+  Future<void> setLoadLock(bool on) async {
+    loadLock = on;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('load_lock', on);
   }
 
   void _saveCues(int deckIndex) {
@@ -1452,10 +1472,14 @@ class DjController extends ChangeNotifier {
   final List<double> _nudgeBend = [0, 0]; // temporary pitch bend while held
   final List<Timer?> _nudgeHold = [null, null];
 
-  void _applyRate(int deckIndex) {
+  /// Rate actually sent to the engine (includes temporary pitch bend).
+  double effectiveRate(int deckIndex) {
     final d = deck(deckIndex);
-    final effective = (d.rate * (1.0 + _nudgeBend[deckIndex])).clamp(0.5, 2.0);
-    _engine.setRate(deckIndex, effective);
+    return (d.rate * (1.0 + _nudgeBend[deckIndex])).clamp(0.5, 2.0);
+  }
+
+  void _applyRate(int deckIndex) {
+    _engine.setRate(deckIndex, effectiveRate(deckIndex));
   }
 
   /// ±0.1 BPM (heard tempo). Rate is derived from the track's original BPM.

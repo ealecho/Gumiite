@@ -352,8 +352,23 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     }
   }
 
+  bool _guardLoadLock(int deck) {
+    if (!widget.dj.isLoadLocked(deck)) return false;
+    final label = deck == 0 ? 'A' : 'B';
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('Deck $label is playing (Load Lock). Pause it first.'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    return true;
+  }
+
   Future<void> _loadRemote(SubsonicTrack track, int deck) async {
     if (_client == null) return;
+    if (_guardLoadLock(deck)) return;
     setState(() {
       _remoteBusyId = track.id;
       _remoteBusyLabel = 'Downloading…';
@@ -493,6 +508,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   }
 
   Future<void> _loadStickTrack(StickTrack t, int deck) async {
+    if (_guardLoadLock(deck)) return;
     setState(() => _stickStatus = 'Opening from USB…');
     final open = await RekordboxImporter.playablePath(t);
     if (!mounted) return;
@@ -591,6 +607,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   }
 
   Future<void> _loadLocal(LibraryTrack t, int deck) async {
+    if (_guardLoadLock(deck)) return;
     final ok = await widget.dj.loadFile(
       deck,
       t.path,
@@ -1160,13 +1177,23 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   }) {
     Future<void> menu(Offset at) async {
       final size = MediaQuery.sizeOf(context);
+      final lockA = widget.dj.isLoadLocked(0);
+      final lockB = widget.dj.isLoadLocked(1);
       final v = await showMenu<int>(
         context: context,
         color: SideDeckTheme.panelAlt,
         position: RelativeRect.fromLTRB(at.dx, at.dy, size.width - at.dx, size.height - at.dy),
         items: [
-          PopupMenuItem(value: 0, enabled: onLoad != null, child: const Text('Load on deck A')),
-          PopupMenuItem(value: 1, enabled: onLoad != null, child: const Text('Load on deck B')),
+          PopupMenuItem(
+            value: 0,
+            enabled: onLoad != null && !lockA,
+            child: Text(lockA ? 'Load on deck A (locked — playing)' : 'Load on deck A'),
+          ),
+          PopupMenuItem(
+            value: 1,
+            enabled: onLoad != null && !lockB,
+            child: Text(lockB ? 'Load on deck B (locked — playing)' : 'Load on deck B'),
+          ),
           if (analyzeLabel.isNotEmpty && (onAnalyze != null || onLoad != null)) ...[
             const PopupMenuDivider(),
             PopupMenuItem(value: 2, enabled: onAnalyze != null, child: Text(analyzeLabel)),
@@ -1427,6 +1454,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   /// Back onto a deck from the history: a stick track opens through the
   /// stick, anything else by its path if the file is still there.
   Future<void> _loadHistoryTrack(PlayedTrack t, int deck) async {
+    if (_guardLoadLock(deck)) return;
     final stick = await RekordboxStore.instance.track(t.path);
     if (!mounted) return;
     if (stick != null) {

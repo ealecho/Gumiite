@@ -771,7 +771,9 @@ class _WaveformViewState extends State<WaveformView> with SingleTickerProviderSt
   @override
   void didUpdateWidget(WaveformView old) {
     super.didUpdateWidget(old);
-    if (widget.position != old.position || widget.playing != old.playing) {
+    if (widget.position != old.position ||
+        widget.playing != old.playing ||
+        widget.rate != old.rate) {
       final err = _shown - widget.position;
       _error = widget.playing && err.abs() < _snapSec ? err : 0;
       _base = widget.position;
@@ -802,7 +804,9 @@ class _WaveformViewState extends State<WaveformView> with SingleTickerProviderSt
     if (w.loopEnabled && loopLen > 0 && _base <= w.loopEnd && t > w.loopEnd) {
       t = w.loopStart + (t - w.loopEnd) % loopLen;
     }
-    setState(() => _shown = t.clamp(0.0, w.duration).toDouble());
+    final next = t.clamp(0.0, w.duration).toDouble();
+    if (next == _shown) return;
+    setState(() => _shown = next);
   }
 
   @override

@@ -66,7 +66,7 @@ class DeckPanel extends StatelessWidget {
       duration: d.duration,
       beatOffset: d.beatOffset,
       bpm: d.bpm,
-      rate: d.rate,
+      rate: controller.effectiveRate(index),
       loopEnabled: d.loopEnabled,
       loopStart: d.loopStart,
       loopEnd: d.loopEnd,

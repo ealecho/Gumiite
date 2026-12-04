@@ -443,6 +443,20 @@ class _SettingsPageState extends State<SettingsPage> {
               if (mounted) setState(() {});
             },
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Load lock'),
+            subtitle: Text(
+              'Stops you from accidentally loading a new track onto a deck while it is '
+              'playing (from the library or MIDI), as on a CDJ. Pause the deck first.',
+              style: TextStyle(color: SideDeckTheme.muted, fontSize: 12, height: 1.4),
+            ),
+            value: widget.dj.loadLock,
+            onChanged: (v) async {
+              await widget.dj.setLoadLock(v);
+              if (mounted) setState(() {});
+            },
+          ),
           const Divider(height: 32),
           const Text(
             'Waveform',
