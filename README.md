@@ -1,7 +1,7 @@
 <p align="center">
-  <img src="fastlane/metadata/android/en-US/images/icon.png" alt="SideDeck" width="128">
+  <img src="fastlane/metadata/android/en-US/images/icon.png" alt="Gumiite" width="128">
 </p>
-<h2 align="center"><b>SideDeck</b></h2>
+<h2 align="center"><b>Gumiite</b></h2>
 <h4 align="center">Free DJ app for Android and iPhone. Mix on your phone, or on hardware.</h4>
 
 <div align="center">
